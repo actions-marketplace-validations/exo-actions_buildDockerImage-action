@@ -173,6 +173,38 @@ jobs:
 
 ---
 
+## Outputs
+
+| Action | Output | Description |
+|---|---|---|
+| `build-and-push-image` | `tags` | Pushed image tags |
+| `build-and-push-image` | `digest` | Pushed image digest (`sha256:...`) |
+| `merge-manifest` | `digest` | Digest of the merged multi-arch manifest (first tag) |
+| `mirror-image` | `digest` | Digest of the mirrored image (first tag) |
+| `mirror-image` | `tagsJson` | Mirrored tags as a JSON array |
+
+`sign-image`, `attest-image`, `cosign-image` and `notation-image` produce no outputs; feed them the `digest` from the build step.
+
+---
+
+## Choosing a signing mechanism
+
+| | `cosign-image` | `notation-image` |
+|---|---|---|
+| Ecosystem | Sigstore | Notary Project (CNCF) |
+| Keyless (OIDC) | Yes (`cosignOidcImage`) | No |
+| Key material | Private key, or keyless | KMS-backed plugin, or a local key and certificate |
+| Verification | Against the signing identity or public key | Against an explicit `trustpolicy.json` and trust store |
+| Pick it when | You want zero key management on GitHub-hosted runners | Your consumers (e.g. Ratify, Azure/AWS admission) enforce Notary signatures |
+
+Both sign the digest, so they can be combined on the same image. Docker Content Trust (`sign-image`) is deprecated; prefer one of the two above.
+
+## CI
+
+`Lint actions` runs actionlint and zizmor on every push. `Self-test composite actions` runs the sub-actions end to end against ghcr.io (manually, and on same-repo PRs touching an `action.yml`); `notation-image` is covered end to end (sign and verify) in local-key mode with a throwaway key; plugin mode needs a KMS and is not covered. All third-party actions are pinned to commit SHAs.
+
+---
+
 ## Inputs
 
 ### build-and-push-image
@@ -272,12 +304,31 @@ jobs:
 | `attestImage` | Enable build-provenance attestation | `false` |
 | `attestSBOM` | Generate an SBOM for the image and attest it with GitHub (needs `attestations`/`id-token` write permissions) | `false` |
 | `attestImageRegistry` | Registry for attestation | `docker.io` |
+| `sbomFormat` | Format of the attested SBOM: `spdx-json` or `cyclonedx-json` (CycloneDX 1.6). With `cyclonedx-json`, each jar and war carries the SHA-1/SHA-256 of its file and syft's own properties are reduced to the file path | `spdx-json` |
+| `syftVersion` | syft version used for the SBOM; empty uses `v1.57.2` with `cyclonedx-json` (the version its hash step was validated with) and the `anchore/sbom-action` default with `spdx-json` | `""` |
 | `DOCKER_USERNAME` | Registry username | *(required)* |
 | `DOCKER_PASSWORD` | Registry password | *(required)* |
 
 ### notation-image
 
-Signs/verifies via the [Notary Project](https://notaryproject.dev)'s `notation` CLI, a separate signing mechanism alongside `cosign-image`. Notation always signs through a KMS-backed plugin (there's no bare-private-key mode); one signature per digest covers every tag pointing at it, so there's no per-tag loop.
+Signs/verifies via the [Notary Project](https://notaryproject.dev)'s `notation` CLI, a separate signing mechanism alongside `cosign-image`. Two signing modes; one signature per digest covers every tag pointing at it, so there's no per-tag loop.
+
+- **Plugin mode:** sign through a KMS-backed plugin (Azure Key Vault, AWS Signer, HashiCorp Vault, ...) with `pluginName`, `pluginUrl`, `pluginChecksum` and `keyId`.
+- **Local-key mode (free, no service):** set `signingKey` and `signingCert` (PEM, from secrets). The key is registered in the runner's Notation config for the signing step and its files are removed afterwards. The key must be unencrypted and the certificate needs a code-signing EKU and digital signature key usage.
+
+```yaml
+- uses: exo-actions/buildDockerImage-action/notation-image@v1
+  with:
+    dockerImage: exoplatform/example
+    dockerImageDigest: ${{ needs.build.outputs.digest }}
+    notationImage: "true"
+    signingKey: ${{ secrets.NOTATION_SIGNING_KEY }}
+    signingCert: ${{ secrets.NOTATION_SIGNING_CERT }}
+    DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+    DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+```
+
+Generate a key and certificate once with `openssl req -x509 -newkey rsa:3072 -nodes -days 365 -keyout key.pem -out cert.pem -subj "/CN=myorg-signing/O=myorg" -addext basicConstraints=critical,CA:FALSE -addext keyUsage=critical,digitalSignature -addext extendedKeyUsage=codeSigning`, store both as secrets (ideally on a protected environment), and give consumers `cert.pem` for their trust store. Rotate before the certificate expires.
 
 | Name | Description | Default |
 |---|---|---|
@@ -285,10 +336,12 @@ Signs/verifies via the [Notary Project](https://notaryproject.dev)'s `notation` 
 | `dockerImageDigest` | Image digest to sign/verify | *(required)* |
 | `dockerRegistry` | Docker registry | `docker.io` |
 | `notationImage` | Enable Notation signing | `false` |
-| `notationVersion` | Version of the Notation CLI to install | `1.3.2` |
+| `notationVersion` | Version of the Notation CLI to install | `1.3.1` |
 | `pluginName` | Signing plugin name (e.g. `azure-kv`, `aws-signer`, `notation-hashicorp-vault`) | `""` |
 | `pluginUrl` / `pluginChecksum` | Download URL and SHA256 of the signing plugin | `""` |
 | `keyId` | KMS key identifier/ARN/URI for the signing key pair | `""` |
+| `signingKey` / `signingCert` | Local-key mode: PEM private key and certificate (chain). Replaces the plugin inputs | `""` |
+| `signingKeyName` | Local-key mode: name the key is registered under | `ci-signing-key` |
 | `signatureFormat` | Signature envelope format: `jws` or `cose` | `cose` |
 | `pluginConfig` | Plugin-defined config (multi-line, `key=value`) | `""` |
 | `timestampUrl` / `timestampRootCert` | RFC 3161 timestamping authority URL and root cert | `""` |
